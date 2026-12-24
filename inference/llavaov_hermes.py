@@ -187,6 +187,7 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
         dtype = sample_k.dtype
         
         new_kv_cache = []
+        new_signatures = []
         
         for layer_idx, (k_layer, v_layer) in enumerate(self.kv_cache):
             
@@ -206,6 +207,8 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
             # === Extract Kept Tokens ===
             k_kept = torch.index_select(k_layer, dim=2, index=safe_idx)
             v_kept = torch.index_select(v_layer, dim=2, index=safe_idx)
+            signatures = self._v_signature_cache[layer_idx]
+            kept_signatures = signatures.index_select(0, safe_idx)
             old_pos_kept = old_position_ids_cache[layer_idx].index_select(0, safe_idx)
             
             # === Determine New Positions for Kept Tokens ===
@@ -240,6 +243,9 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
                     v_pruned = torch.index_select(v_layer, dim=2, index=prune_indices)
                     
                     v_summary = v_pruned.mean(dim=2, keepdim=True)
+                    # Each layer folds its own subset, so summarize its cached signatures.
+                    folded = signatures.index_select(0, prune_indices).mean(0, keepdim=True)
+                    kept_signatures = torch.cat([kept_signatures, F.normalize(folded, dim=-1)])
                     
                     old_pos_pruned = old_position_ids_cache[layer_idx].index_select(0, prune_indices)
                     
@@ -279,10 +285,12 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
                 new_pos_layer = new_pos_kept
 
             new_kv_cache.append((k_final.contiguous(), v_final.contiguous()))
+            new_signatures.append(kept_signatures)
             
             self._position_ids_cache[layer_idx] = new_pos_layer.clone()
         
         self.kv_cache = new_kv_cache
+        self._v_signature_cache = new_signatures
         
         new_lens = self._get_cache_seq_len_per_layer()
         logger.info(f"Layer-wise shrink completed. Lengths: min={min(new_lens)}, max={max(new_lens)}, "
@@ -323,9 +331,18 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
         print(f"Global question: {global_query}")
         return local_query, global_query
     
+    def clear_cache(self):
+        self._v_signature_cache = []
+        super().clear_cache()
+
     @torch.inference_mode()
     def encode_init_prompt(self):
         super().encode_init_prompt()
+        # Reserve prompt rows so signatures use the same absolute indices as KV.
+        self._v_signature_cache = [
+            v.new_zeros((v.shape[2], v.shape[-1]), dtype=torch.float32, device=self.device)
+            for _, v in self.kv_cache
+        ]
         self.total_processed_frames = 0
         curr_lens = self._get_cache_seq_len_per_layer()
         for layer_idx in range(self.num_layers):
@@ -386,6 +403,7 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
         )
         self.kv_cache = out.past_key_values
         self.kv_cache = contiguous_kv(self.kv_cache)
+        self._append_v_signatures(q_len)
 
         self._append_position_ids(start_pos_per_layer, q_len)
         self.last_encoded_frames = video_chunk.shape[0]
@@ -474,24 +492,207 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
         
         return attention_weights_list
 
+    def _append_v_signatures(self, chunk_len):
+        if chunk_len == 0:
+            return
+        # Only the newly appended suffix is aligned across layers after pruning.
+        # Reduce heads first to avoid materializing [L, H, chunk_len, D] in FP32.
+        head_means = []
+        for layer, (_, values) in enumerate(self.kv_cache):
+            if values.shape[2] != self._v_signature_cache[layer].shape[0] + chunk_len:
+                raise RuntimeError(f"KV and V-signature lengths disagree at layer {layer}")
+            chunk = values[0, :, -chunk_len:, :]
+            head_means.append(chunk.mean(0, keepdim=True, dtype=torch.float32).to(self.device))
+        signature = self.compute_v_signature(torch.stack(head_means))
+        self._v_signature_cache = [
+            torch.cat([previous, signature], dim=0) for previous in self._v_signature_cache
+        ]
+
+    def compute_v_signature(self, V, eps=1e-8):
+        """
+        Calculate by averaging the value tensor across layers
+        and across attention heads and unit-normalizing.
+
+        Input:
+            V: [num_layers, num_heads, seq_len, head_dim]
+
+        Output:
+            v: [seq_len, head_dim]
+        """
+
+        u = V.float().mean(dim=(0, 1))  # [N, D]
+
+        v = u / (u.norm(p=2, dim=-1, keepdim=True) + eps)
+
+        return v
+
+    def choose_greedy_token(
+        self,
+        hermes_score,
+        v_signature,
+        k_max,
+        k_min=1,
+        lambda_=0.5,
+        tau=0.9
+    ):
+        """
+        Greedy token selection with diversity penalty
+        and adaptive coverage-based stopping.
+
+        Input:
+            hermes_score: [N]
+            v_signature: [N, D]
+            k_max: maximum token budget
+            k_min: minimum token budget
+            lambda_: redundancy penalty coefficient
+            tau: coverage threshold
+
+        Output:
+            selected: [K_t] relative indices of selected tokens
+        """
+
+        device = hermes_score.device
+        N = hermes_score.shape[0]
+
+        k_max = min(k_max, N)
+        k_min = min(k_min, k_max)
+
+        if k_max <= 0:
+            return torch.empty(0, dtype=torch.long, device=device)
+
+        # Normalize HERMES scores
+        scores = hermes_score.float()
+        total_score = scores.sum()
+
+        if total_score > 0:
+            p = scores / total_score
+        else:
+            p = torch.full_like(scores, 1.0 / N)
+
+        # Initialize
+        selected = []
+        max_similarity = torch.zeros_like(scores)
+        selected_mask = torch.zeros(N, dtype=torch.bool, device=device)
+
+        for _ in range(k_max):
+
+            # Equation (2): Marginal gain
+            gain = scores - lambda_ * max_similarity
+
+            # Exclude previously selected tokens
+            gain[selected_mask] = -torch.inf
+
+            # Equation (3): Greedy selection
+            idx = torch.argmax(gain)
+
+            selected.append(idx)
+            selected_mask[idx] = True
+
+            # Cosine similarity with the newly selected token
+            similarity = v_signature @ v_signature[idx]
+
+            # Update maximum similarity
+            max_similarity = torch.maximum(
+                max_similarity,
+                similarity
+            )
+
+            # Weighted Facility-Location Coverage
+            coverage = (p * max_similarity).sum()
+
+            # Adaptive stopping
+            if len(selected) >= k_min and coverage >= tau:
+                break
+
+        return torch.stack(selected)
+
+
+    @torch.no_grad()
+    def select_diverse_dynamic_k(self, refined_scores, k_min=2000, k_max=6000,
+                                 lam=0.5, cov_tau=0.90, block_size=128):
+        """Select a shared block budget, with independent visual indices per layer."""
+        if block_size <= 0 or k_max < 1 or k_min < 0:
+            raise ValueError("Expected positive block_size and k_max, and nonnegative k_min")
+
+        start = self.visual_start_idx
+        lengths = [s.numel() for s in refined_scores]
+        layers, width = len(lengths), max(lengths)
+        limit = min(width, k_max)
+        minimum = min(k_min, limit)
+        if width <= minimum:
+            return [list(range(start + n)) for n in lengths], width
+
+        # Right-pad shorter caches. Padded entries have zero weight and cannot be kept.
+        device = refined_scores[0].device
+        features = self._v_signature_cache[0].shape[-1]
+        vectors = torch.zeros((layers, width, features), device=device, dtype=torch.float32)
+        scores = vectors.new_zeros((layers, width))
+        for layer, (score, n) in enumerate(zip(refined_scores, lengths)):
+            if not n:
+                continue
+            signatures = self._v_signature_cache[layer][start:]
+            if signatures.shape[0] != n:
+                raise RuntimeError(f"Score and V-signature lengths disagree at layer {layer}")
+            vectors[layer, :n] = signatures
+            scores[layer, :n] = score
+
+        valid = torch.arange(width, device=device)[None, :] < torch.tensor(lengths, device=device)[:, None]
+        low = scores.masked_fill(~valid, torch.inf).amin(1, keepdim=True)
+        high = scores.masked_fill(~valid, -torch.inf).amax(1, keepdim=True)
+        normalized = ((scores - low) / (high - low + 1e-6)).masked_fill(~valid, 0)
+        weights = (normalized + 1e-6).masked_fill(~valid, 0)
+        weights /= weights.sum(1, keepdim=True).clamp_min(1e-6)
+
+        max_sim = torch.zeros_like(scores)
+        selected = torch.zeros_like(valid)
+        first = self.short_term_threshold if self.short_term_threshold < layers else 0
+        count = 0
+        while count < limit:
+            step = min(block_size, limit - count)
+            gain = normalized - lam * max_sim
+            gain[:self.short_term_threshold] = normalized[:self.short_term_threshold]
+            gain.masked_fill_(selected | ~valid, -torch.inf)
+            indices = gain.topk(step, dim=1, sorted=False).indices
+            selected.scatter_(1, indices, True)
+            count += step
+            if count == limit:
+                break
+
+            # Only middle/deep layers need similarities for penalties and stopping.
+            idx = indices[first:, :, None].expand(-1, -1, features)
+            picked = vectors[first:].gather(1, idx)
+            sims = torch.bmm(vectors[first:], picked.transpose(1, 2)).amax(-1)
+            max_sim[first:] = torch.maximum(max_sim[first:], sims)
+            if count >= minimum:
+                coverage = (weights[first:] * max_sim[first:]).sum(1).mean()
+                if coverage.item() >= cov_tau:
+                    break
+
+        selected &= valid
+        # Folding appends one summary only when a long-term layer actually loses tokens.
+        drop = scores.masked_fill(~selected, torch.inf).argmin(1, keepdim=True)
+        needs_summary = torch.tensor(
+            [i >= self.long_term_threshold and n > count for i, n in enumerate(lengths)],
+            device=device
+        )
+        selected.scatter_(1, drop, selected.gather(1, drop) & ~needs_summary[:, None])
+
+        # Transfer the mask once. nonzero on CPU preserves chronological order.
+        prefix = list(range(start))
+        keep = [prefix + (row.nonzero().flatten() + start).tolist() for row in selected.cpu()]
+        return keep, count
+
     def prune_kv_cache_by_attention(self, attn_weights_local, attn_weights_global, attn_weights_mixed, num_keep=3000):
         device = self.device
         visual_start_idx = self.visual_start_idx
-        num_layers = len(attn_weights_local)
-        
         curr_cache_lens = self._get_cache_seq_len_per_layer()
         
         question_len_local = attn_weights_local[0].shape[2]
         question_len_global = attn_weights_global[0].shape[2]
         question_len_mixed = attn_weights_mixed[0].shape[2]
 
-        total_budget = num_keep * num_layers
-        budget_per_layer = self.allocate_budget_by_depth(total_budget, num_layers)
-        
-        keep_indices_all_layers = []
-
         layer_raw_scores = []
-        layer_configs = []
+        layer_types = []
 
         for layer_idx in range(len(attn_weights_local)):
             curr_len = curr_cache_lens[layer_idx]
@@ -535,11 +736,6 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
             if end_idx <= self.token_activity_cache[layer_idx].shape[0]:
                 self.token_activity_cache[layer_idx][visual_start_idx:end_idx] += visual_attn_weights
             
-            layer_budget = budget_per_layer[layer_idx]
-            
-            if layer_type == 'long-term':
-                layer_budget = max(0, layer_budget - 1)
-
             positions = torch.arange(num_visual_tokens, device=device, dtype=torch.float32)
             time_distances = (num_visual_tokens - 1 - positions) / max(num_visual_tokens - 1, 1)
             
@@ -554,16 +750,12 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
             raw_score = attn_norm * (1 - layer_recency_alpha) + recency_norm * layer_recency_alpha
             
             layer_raw_scores.append(raw_score)
-            layer_configs.append({
-                'budget': min(layer_budget, num_visual_tokens),
-                'layer_type': layer_type,
-                'visual_start_idx': visual_start_idx
-            })
+            layer_types.append(layer_type)
         
         refined_scores = [s.clone() for s in layer_raw_scores]
         
         for i in range(len(refined_scores) - 2, -1, -1):
-            current_type = layer_configs[i]['layer_type']
+            current_type = layer_types[i]
             
             # TODO: change hard code here
             if current_type == 'long-term':
@@ -588,22 +780,9 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
             else:
                 refined_scores[i] = (1 - gamma) * score_current + gamma * score_next
 
-        for layer_idx, score in enumerate(refined_scores):
-            config = layer_configs[layer_idx]
-            actual_num_keep = config['budget']
-            start_idx = config['visual_start_idx']
-            
-            topk_indices_relative = torch.topk(score, actual_num_keep, sorted=False)[1]
-            topk_indices_absolute = topk_indices_relative + start_idx
-            topk_indices_absolute_sorted = torch.sort(topk_indices_absolute)[0]
-            
-            keep_indices = torch.cat([
-                torch.arange(start_idx, device=device), 
-                topk_indices_absolute_sorted
-            ]).tolist()
-            
-            keep_indices_all_layers.append(keep_indices)
-        
+        keep_indices_all_layers, _ = self.select_diverse_dynamic_k(
+            refined_scores, k_max=num_keep
+        )
         return keep_indices_all_layers
     
     @torch.inference_mode()
@@ -709,15 +888,14 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
         self._layer_position_ids.clear()
         
         print(f"GPU memory usage: {self.get_gpu_memory_usage_gb()} GB")
-        current_k_states_len = self.kv_cache[0][0].shape[2]
+        cache_lengths = self._get_cache_seq_len_per_layer()
         
         keep_indices_all_layers = self.prune_kv_cache_by_attention(
             attn_weights_local, attn_weights_global, attn_weights_mixed, 
             num_keep=self.kv_size
         )
         
-        if current_k_states_len > self.kv_size:
-            print(f"Applying KV-Cache compression due to k_states > {self.kv_size}")
+        if any(len(ids) < n for ids, n in zip(keep_indices_all_layers, cache_lengths)):
             self.apply_kv_cache_pruning_strict(keep_indices_all_layers)
     
     @torch.inference_mode()
@@ -877,6 +1055,7 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
             truncated_k = k_cache[:, :, :target_len, :]
             truncated_v = v_cache[:, :, :target_len, :]
             truncated_cache.append((truncated_k, truncated_v))
+            self._v_signature_cache[layer_idx] = self._v_signature_cache[layer_idx][:target_len]
         
         if isinstance(self.kv_cache, DynamicCache):
             self.kv_cache = DynamicCache.from_legacy_cache(truncated_cache)
