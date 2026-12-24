@@ -15,4 +15,4 @@ python video_qa/run_infer.py \
     --model ${model} \
     --dataset ${dataset} \
     --sample_fps 0.5 \
-    --kv_size 8
+    --kv_size 8000

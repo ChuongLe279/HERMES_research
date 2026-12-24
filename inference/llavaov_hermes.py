@@ -608,9 +608,11 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
 
 
     @torch.no_grad()
-    def select_diverse_dynamic_k(self, refined_scores, k_min=2000, k_max=6000,
-                                 lam=0.5, cov_tau=0.90, block_size=128):
+    def select_diverse_dynamic_k(self, refined_scores, k_min=None, k_max=6000,
+                                 lam=0.5, cov_tau=0.90, block_size=32):
         """Select a shared block budget, with independent visual indices per layer."""
+        if k_min is None:
+            k_min = max(1, int(k_max * 0.25))
         if block_size <= 0 or k_max < 1 or k_min < 0:
             raise ValueError("Expected positive block_size and k_max, and nonnegative k_min")
 
@@ -637,15 +639,23 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
             scores[layer, :n] = score
 
         valid = torch.arange(width, device=device)[None, :] < torch.tensor(lengths, device=device)[:, None]
+        # Mean-center signatures per layer to remove anisotropic DC bias before cosine similarity.
+        valid_f = valid.unsqueeze(-1).to(vectors.dtype)
+        v_mean = (vectors * valid_f).sum(dim=1, keepdim=True) / valid_f.sum(dim=1, keepdim=True).clamp_min(1.0)
+        vectors = F.normalize((vectors - v_mean) * valid_f, dim=-1, eps=1e-6)
+
         low = scores.masked_fill(~valid, torch.inf).amin(1, keepdim=True)
         high = scores.masked_fill(~valid, -torch.inf).amax(1, keepdim=True)
         normalized = ((scores - low) / (high - low + 1e-6)).masked_fill(~valid, 0)
-        weights = (normalized + 1e-6).masked_fill(~valid, 0)
-        weights /= weights.sum(1, keepdim=True).clamp_min(1e-6)
+        weights = scores.clamp_min(0).masked_fill(~valid, 0)
+        weight_sums = weights.sum(1, keepdim=True)
+        uniform = valid.to(scores.dtype) / valid.sum(1, keepdim=True).clamp_min(1)
+        weights = torch.where(weight_sums > 0, weights / weight_sums.clamp_min(1e-6), uniform)
 
         max_sim = torch.zeros_like(scores)
         selected = torch.zeros_like(valid)
         first = self.short_term_threshold if self.short_term_threshold < layers else 0
+        cov_start = self.long_term_threshold if self.long_term_threshold < layers else first
         count = 0
         while count < limit:
             step = min(block_size, limit - count)
@@ -663,8 +673,10 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
             picked = vectors[first:].gather(1, idx)
             sims = torch.bmm(vectors[first:], picked.transpose(1, 2)).amax(-1)
             max_sim[first:] = torch.maximum(max_sim[first:], sims)
+            max_sim[first:] = max_sim[first:].masked_fill(selected[first:], 1.0)
             if count >= minimum:
-                coverage = (weights[first:] * max_sim[first:]).sum(1).mean()
+                # Measure global semantic coverage on long-term layers (no recency bias).
+                coverage = (weights[cov_start:] * max_sim[cov_start:]).sum(1).mean()
                 if coverage.item() >= cov_tau:
                     break
 
@@ -787,6 +799,11 @@ class LlavaOneVision_Hermes(LlavaOnevisionForConditionalGeneration, Abstract_Her
     
     @torch.inference_mode()
     def pseudo_forward(self, local_question=None, global_question=None):
+        cache_lengths = self._get_cache_seq_len_per_layer()
+        max_visual_len = max((n - self.visual_start_idx for n in cache_lengths), default=0)
+        if self.kv_size is None or max_visual_len <= self.kv_size:
+            return
+
         device = self.device
         
         if local_question is None:
